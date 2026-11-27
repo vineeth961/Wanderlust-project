@@ -21,3 +21,5 @@ coverage/
 .DS_Store
 *.log
 dependency-check-report.xml
+*.zip
+*:Zone.Identifier
