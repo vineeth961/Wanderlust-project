@@ -1,0 +1,2 @@
+# cp terraform.tfvars.example terraform.tfvars   (terraform.tfvars is git-ignored)
+my_ip_cidr = "203.0.113.7/32" # replace with: $(curl -s https://checkip.amazonaws.com)/32

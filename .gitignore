@@ -1,0 +1,23 @@
+# secrets / env
+.env
+.env.local
+*.pem
+*.key
+terraform/terraform.tfvars
+
+# terraform
+**/.terraform/
+*.tfstate
+*.tfstate.*
+crash.log
+.terraform.lock.hcl.bak
+
+# node
+node_modules/
+dist/
+coverage/
+
+# misc
+.DS_Store
+*.log
+dependency-check-report.xml
