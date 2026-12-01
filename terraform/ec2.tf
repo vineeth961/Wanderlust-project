@@ -70,6 +70,10 @@ resource "aws_security_group" "jenkins_master" {
 }
 
 resource "aws_instance" "jenkins_master" {
+  lifecycle {
+    ignore_changes = [ami]
+  }
+
   ami                    = data.aws_ami.ubuntu.id
   instance_type          = var.instance_type
   key_name               = aws_key_pair.deployer.key_name
@@ -88,6 +92,10 @@ resource "aws_instance" "jenkins_master" {
 
 # Optional: the Jenkins worker described in the README. Same SG, so the master can SSH to it.
 resource "aws_instance" "jenkins_worker" {
+  lifecycle {
+    ignore_changes = [ami]
+  }
+
   ami                    = data.aws_ami.ubuntu.id
   instance_type          = var.instance_type
   key_name               = aws_key_pair.deployer.key_name
