@@ -18,7 +18,7 @@ spec:
     spec:
       containers:
         - name: backend
-          image: 667747482143.dkr.ecr.ap-southeast-2.amazonaws.com/wanderlust-backend-beta:v1
+          image: 667747482143.dkr.ecr.ap-southeast-2.amazonaws.com/wanderlust-backend-beta:v2
           ports:
             - containerPort: 8080
 ---
