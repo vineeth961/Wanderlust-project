@@ -7,7 +7,7 @@ pipeline {
         AWS_REGION  = "ap-southeast-2"
         REGISTRY    = "667747482143.dkr.ecr.ap-southeast-2.amazonaws.com"
         // EC2 instance id of one EKS worker node (used by Automations/*.sh to look up its public IP)
-        INSTANCE_ID = "i-REPLACE_ME"
+        INSTANCE_ID = "i-07f84ac8c6292edf3"
     }
     
     parameters {
