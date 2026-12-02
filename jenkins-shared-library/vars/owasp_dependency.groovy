@@ -1,6 +1,9 @@
-// Requires the "OWASP Dependency-Check" plugin and a tool installation named "dc"
-// (Manage Jenkins -> Tools -> Dependency-Check installations).
+// Requires a Dependency-Check tool named "dc" and (for working scans) a Jenkins
+// "Secret text" credential with id "nvd-api-key" holding a free NVD API key.
+// catchError keeps the pipeline going if this scan fails; the stage is marked unstable.
 def call() {
-    dependencyCheck additionalArguments: '--scan ./ --disableYarnAudit --disableNodeAudit', odcInstallation: 'dc'
-    dependencyCheckPublisher pattern: '**/dependency-check-report.xml'
+    catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE') {
+        dependencyCheck additionalArguments: '--scan ./ --disableYarnAudit --disableNodeAudit', odcInstallation: 'dc', nvdCredentialsId: 'nvd-api-key'
+        dependencyCheckPublisher pattern: '**/dependency-check-report.xml'
+    }
 }
