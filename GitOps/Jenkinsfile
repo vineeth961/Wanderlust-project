@@ -1,6 +1,12 @@
 @Library('Shared') _
 pipeline {
     agent {label 'Node'}
+
+    options { disableConcurrentBuilds() }
+
+    environment {
+        KUBECONFIG = "${WORKSPACE}/.kubeconfig"
+    }
     
     parameters {
         string(name: 'FRONTEND_DOCKER_TAG', defaultValue: '', description: 'Frontend Docker tag of the image built by the CI job')
@@ -42,6 +48,15 @@ pipeline {
             }
         }
         
+        stage("Preflight: cluster access"){
+            steps{
+                // Fails here, before anything changes, if the worker cannot reach the cluster
+                sh '''
+                    aws eks update-kubeconfig --name wanderlust --region ap-southeast-2 --kubeconfig "$KUBECONFIG"
+                    kubectl -n wanderlust get deployment backend-deployment frontend-deployment
+                '''
+            }
+        }
         
         stage("Update: Kubernetes manifests"){
             steps{
@@ -77,12 +92,26 @@ pipeline {
                         git add kubernetes/
 
                         echo "Commiting changes: "
-                        git diff --cached --quiet && echo "No manifest changes to commit" || git commit -m "Updated image tags (CD build ${BUILD_NUMBER})"
+                        rm -f .cd_commit
+                        if git diff --cached --quiet; then
+                            echo "No manifest changes to commit"
+                        else
+                            git commit -m "Updated image tags (CD build ${BUILD_NUMBER})"
+                            git rev-parse HEAD > .cd_commit
+                        fi
                         
                         echo "Pushing changes to github: "
                         git push https://github.com/vineeth961/Wanderlust-project.git main
                     '''
                     }
+                }
+            }
+        }
+
+        stage("Verify: health check and auto rollback"){
+            steps{
+                withCredentials([gitUsernamePassword(credentialsId: 'Github-cred', gitToolName: 'Default')]) {
+                    sh '''bash Automations/verify_and_rollback.sh "$BACKEND_DOCKER_TAG" "$FRONTEND_DOCKER_TAG" "$(cat .cd_commit 2>/dev/null)"'''
                 }
             }
         }
