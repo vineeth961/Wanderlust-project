@@ -91,6 +91,18 @@ pipeline {
             }
         }
         
+        stage("Unit Tests"){
+            when { expression { env.SKIP_CI != "true" } }
+            steps{
+                dir('backend'){
+                    sh 'docker run --rm -v "$PWD":/src:ro node:21 sh -c "cp -r /src /tmp/app && cd /tmp/app && npm install && npx jest tests/unit --ci --forceExit"'
+                }
+                dir('frontend'){
+                    sh 'docker run --rm -v "$PWD":/src:ro node:21 sh -c "cp -r /src /tmp/app && cd /tmp/app && npm install && npx jest App.test --ci"'
+                }
+            }
+        }
+
         stage('Exporting environment variables') {
             when { expression { env.SKIP_CI != "true" } }
             parallel{
