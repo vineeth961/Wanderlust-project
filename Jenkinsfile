@@ -19,9 +19,10 @@ pipeline {
         stage("Validate Parameters") {
             steps {
                 script {
-                    if (params.FRONTEND_DOCKER_TAG == '' || params.BACKEND_DOCKER_TAG == '') {
-                        error("FRONTEND_DOCKER_TAG and BACKEND_DOCKER_TAG must be provided.")
-                    }
+                    env.FRONTEND_TAG = env.FRONTEND_TAG?.trim() ? env.FRONTEND_TAG.trim() : "build-${BUILD_NUMBER}"
+                    env.BACKEND_TAG = env.BACKEND_TAG?.trim() ? env.BACKEND_TAG.trim() : "build-${BUILD_NUMBER}"
+                    echo "Frontend image tag: ${env.FRONTEND_TAG}"
+                    echo "Backend image tag: ${env.BACKEND_TAG}"
                 }
             }
         }
@@ -105,11 +106,11 @@ pipeline {
             steps{
                 script{
                         dir('backend'){
-                            docker_build("wanderlust-backend-beta","${params.BACKEND_DOCKER_TAG}",env.REGISTRY)
+                            docker_build("wanderlust-backend-beta","${env.BACKEND_TAG}",env.REGISTRY)
                         }
                     
                         dir('frontend'){
-                            docker_build("wanderlust-frontend-beta","${params.FRONTEND_DOCKER_TAG}",env.REGISTRY)
+                            docker_build("wanderlust-frontend-beta","${env.FRONTEND_TAG}",env.REGISTRY)
                         }
                 }
             }
@@ -118,8 +119,8 @@ pipeline {
         stage("Docker: Push to ECR"){
             steps{
                 script{
-                    docker_push("wanderlust-backend-beta","${params.BACKEND_DOCKER_TAG}",env.REGISTRY) 
-                    docker_push("wanderlust-frontend-beta","${params.FRONTEND_DOCKER_TAG}",env.REGISTRY)
+                    docker_push("wanderlust-backend-beta","${env.BACKEND_TAG}",env.REGISTRY) 
+                    docker_push("wanderlust-frontend-beta","${env.FRONTEND_TAG}",env.REGISTRY)
                 }
             }
         }
@@ -128,8 +129,8 @@ pipeline {
         success{
             archiveArtifacts artifacts: '*.xml', allowEmptyArchive: true, followSymlinks: false
             build job: "Wanderlust-CD", parameters: [
-                string(name: 'FRONTEND_DOCKER_TAG', value: "${params.FRONTEND_DOCKER_TAG}"),
-                string(name: 'BACKEND_DOCKER_TAG', value: "${params.BACKEND_DOCKER_TAG}")
+                string(name: 'FRONTEND_DOCKER_TAG', value: "${env.FRONTEND_TAG}"),
+                string(name: 'BACKEND_DOCKER_TAG', value: "${env.BACKEND_TAG}")
             ]
         }
     }
