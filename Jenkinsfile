@@ -42,7 +42,21 @@ pipeline {
             }
         }
         
+        stage("Check CD-only commit") {
+            steps {
+                script {
+                    def changedFiles = sh(script: "git diff-tree --no-commit-id --name-only -r HEAD", returnStdout: true).trim().readLines()
+                    if (changedFiles && changedFiles.every { it.startsWith("kubernetes/") }) {
+                        env.SKIP_CI = "true"
+                        currentBuild.result = "NOT_BUILT"
+                        echo "Only Kubernetes manifests changed. Skipping CI."
+                    }
+                }
+            }
+        }
+
         stage("Trivy: Filesystem scan"){
+            when { expression { env.SKIP_CI != "true" } }
             steps{
                 script{
                     trivy_scan()
@@ -51,6 +65,7 @@ pipeline {
         }
 
         stage("OWASP: Dependency check"){
+            when { expression { env.SKIP_CI != "true" } }
             steps{
                 script{
                     owasp_dependency()
@@ -59,6 +74,7 @@ pipeline {
         }
         
         stage("SonarQube: Code Analysis"){
+            when { expression { env.SKIP_CI != "true" } }
             steps{
                 script{
                     sonarqube_analysis("Sonar","wanderlust","wanderlust")
@@ -67,6 +83,7 @@ pipeline {
         }
         
         stage("SonarQube: Code Quality Gates"){
+            when { expression { env.SKIP_CI != "true" } }
             steps{
                 script{
                     sonarqube_code_quality()
@@ -75,6 +92,7 @@ pipeline {
         }
         
         stage('Exporting environment variables') {
+            when { expression { env.SKIP_CI != "true" } }
             parallel{
                 stage("Backend env setup"){
                     steps {
@@ -103,6 +121,7 @@ pipeline {
         }
         
         stage("Docker: Build Images"){
+            when { expression { env.SKIP_CI != "true" } }
             steps{
                 script{
                         dir('backend'){
@@ -117,6 +136,7 @@ pipeline {
         }
         
         stage("Docker: Push to ECR"){
+            when { expression { env.SKIP_CI != "true" } }
             steps{
                 script{
                     docker_push("wanderlust-backend-beta","${env.BACKEND_TAG}",env.REGISTRY) 
