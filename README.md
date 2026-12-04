@@ -253,8 +253,6 @@ terraform plan      # read it: the line must say "0 to destroy"
 terraform apply
 ```
 
-<!-- SCREENSHOT 01: terminal showing "Apply complete!" and the outputs. -->
-![Terraform apply complete](docs/screenshots/01-terraform-apply.png)
 
 <!-- SCREENSHOT 02: AWS console, EC2 instances list (master, worker, two EKS nodes). -->
 ![EC2 instances](docs/screenshots/02-aws-ec2-instances.png)
