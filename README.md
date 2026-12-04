@@ -1,538 +1,807 @@
-> [!Important]
-> **This is a personal fork ([vineeth961/Wanderlust-project](https://github.com/vineeth961/Wanderlust-project)) adapted for AWS account 667747482143 in `ap-southeast-2`.** Read [`SETUP-NOTES.md`](SETUP-NOTES.md) first: it lists every placeholder you must fill in and the changes made versus the original. **In this fork Terraform creates the EKS cluster, nodes and ECR repositories**, so skip the README's `eksctl`, `aws configure` and `aws ecr create-repository` steps.
+# Wanderlust: a DevSecOps pipeline on AWS EKS
 
-# Wanderlust - Your Ultimate Travel Blog 🌍✈️
+A three-tier travel-blog application (React, Node.js/Express, MongoDB, Redis) delivered through a complete DevSecOps workflow: **Terraform** builds the AWS infrastructure, **Jenkins** builds, scans and publishes container images, **ArgoCD** deploys them to **Amazon EKS** from Git (GitOps), and **Prometheus, Grafana and Alertmanager** watch the cluster and send **email alerts**.
 
-WanderLust is a simple MERN travel blog website ✈ This project is aimed to help people to contribute in open source, upskill in react and also master git.
+> The application is based on the open-source *Wanderlust Mega Project*. The infrastructure, pipelines, GitOps, monitoring and documentation in this repository are my own adaptation for my AWS account and GitHub repository.
 
-![Preview Image](https://github.com/krishnaacharyaa/wanderlust/assets/116620586/17ba9da6-225f-481d-87c0-5d5a010a9538)
-#
+<!-- SCREENSHOT 14: the running website. Put it right under the title. -->
+![Wanderlust running on EKS](docs/screenshots/14-app-home.png)
 
-# Wanderlust Mega Project End to End Implementation
+---
 
-### In this demo, we will see how to deploy an end to end three tier MERN stack application on EKS cluster.
-#
-### <mark>Project Deployment Flow:</mark>
-<img src="Assets/DevSecOps%2BGitOps.gif" />
+## Table of contents
 
-#
+1. [What this project demonstrates](#1-what-this-project-demonstrates)
+2. [Architecture](#2-architecture)
+3. [Technology stack](#3-technology-stack)
+4. [Repository structure](#4-repository-structure)
+5. [The application](#5-the-application)
+6. [Prerequisites](#6-prerequisites)
+7. [Step 1: Infrastructure with Terraform](#7-step-1-infrastructure-with-terraform)
+8. [Step 2: Configure Jenkins, the worker and SonarQube](#8-step-2-configure-jenkins-the-worker-and-sonarqube)
+9. [Step 3: Connect to the cluster and deploy by hand](#9-step-3-connect-to-the-cluster-and-deploy-by-hand)
+10. [Step 4: The CI pipeline](#10-step-4-the-ci-pipeline)
+11. [Step 5: The CD pipeline and GitOps with ArgoCD](#11-step-5-the-cd-pipeline-and-gitops-with-argocd)
+12. [Step 6: Monitoring and email alerts](#12-step-6-monitoring-and-email-alerts)
+13. [Testing the whole workflow](#13-testing-the-whole-workflow)
+14. [Security design](#14-security-design)
+15. [Cost and teardown](#15-cost-and-teardown)
+16. [Troubleshooting](#16-troubleshooting)
+17. [Known limitations and next steps](#17-known-limitations-and-next-steps)
+18. [Credits](#18-credits)
 
-## Tech stack used in this project:
-- GitHub (Code)
-- Docker (Containerization)
-- Jenkins (CI)
-- OWASP (Dependency check)
-- SonarQube (Quality)
-- Trivy (Filesystem Scan)
-- ArgoCD (CD)
-- Redis (Caching)
-- AWS EKS (Kubernetes)
-- Helm (Monitoring using grafana and prometheus)
+---
 
-### How pipeline will look after deployment:
-- <b>CI pipeline to build and push</b>
-![image](https://github.com/user-attachments/assets/20542d8b-0701-43ed-b2f8-82f8ed28d053)
+## 1. What this project demonstrates
 
-- <b>CD pipeline to update application version</b>
-![image](https://github.com/user-attachments/assets/8fd13807-622e-45f7-af23-dcc1ba30ca5d)
+| Area | What was built |
+|---|---|
+| **Infrastructure as Code** | Terraform creates the Jenkins servers, the EKS cluster and node group, ECR repositories, IAM roles and firewall rules. One `terraform destroy` removes everything. |
+| **Continuous Integration** | A Jenkins pipeline checks out the code, scans it (Trivy, OWASP Dependency-Check, SonarQube), builds two Docker images and pushes them to Amazon ECR. |
+| **Continuous Delivery / GitOps** | A second Jenkins job writes the new image tag into the Kubernetes manifests in Git. ArgoCD, running inside the cluster, notices the commit and updates the cluster. |
+| **Kubernetes** | Deployments, Services (ClusterIP and NodePort), a namespace, persistent storage and DNS-based service discovery on EKS. |
+| **Observability** | Prometheus metrics, Grafana dashboards and Alertmanager email alerts for the application's namespace and the cluster's nodes. |
+| **Reliability checks** | <!-- CHECK: adjust this row to match your Jenkinsfile --> Unit tests, a post-deployment health check, and an automatic rollback when the check fails. |
+| **Secrets handling** | The JWT signing secret and all tokens live in Jenkins credentials, not in Git. Servers use IAM roles instead of stored AWS keys. |
 
-- <b>ArgoCD application for deployment on EKS</b>
-![image](https://github.com/user-attachments/assets/1ea9d486-656e-40f1-804d-2651efb54cf6)
+---
 
-#
-> [!Important]
-> Below table helps you to navigate to the particular tool installation section fast.
+## 2. Architecture
 
-| Tech stack    | Installation |
-| -------- | ------- |
-| Jenkins Master | <a href="#Jenkins">Install and configure Jenkins</a>     |
-| eksctl | <a href="#EKS">Install eksctl</a>     |
-| Argocd | <a href="#Argo">Install and configure ArgoCD</a>     |
-| Jenkins-Worker Setup | <a href="#Jenkins-worker">Install and configure Jenkins Worker Node</a>     |
-| OWASP setup | <a href="#Owasp">Install and configure OWASP</a>     |
-| SonarQube | <a href="#Sonar">Install and configure SonarQube</a>     |
-| Email Notification Setup | <a href="#Mail">Email notification setup</a>     |
-| Monitoring | <a href="#Monitor">Prometheus and grafana setup using helm charts</a>
-| Clean Up | <a href="#Clean">Clean up</a>     |
-#
+```mermaid
+flowchart LR
+  Dev[Developer] -->|git push| GH[(GitHub)]
 
-### Pre-requisites to implement this project:
-#
+  subgraph AWS["AWS - ap-southeast-2"]
+    subgraph JK["Jenkins servers (EC2)"]
+      M["Master: Jenkins UI + SonarQube"]
+      W["Worker: Docker, Trivy, AWS CLI"]
+    end
+    ECR[(Amazon ECR)]
+    subgraph EKS["EKS cluster"]
+      ARGO[ArgoCD]
+      subgraph NS["namespace: wanderlust"]
+        FE[frontend]
+        BE[backend]
+        MG[(MongoDB)]
+        RD[(Redis)]
+      end
+      MON["Prometheus, Grafana, Alertmanager"]
+    end
+  end
 
-> [!Note]
-> This project will be implemented on Asia Pacific Sydney region (ap-southeast-2).
-
-- <b>Create 1 Master machine on AWS with 2CPU, 8GB of RAM (t2.large) and 29 GB of storage and install Docker on it.</b>
-#
-- <b>Open the below ports in security group of master machine and also attach same security group to Jenkins worker node (We will create worker node shortly)</b>
-![image](https://github.com/user-attachments/assets/4e5ecd37-fe2e-4e4b-a6ba-14c7b62715a3)
-
-> [!Note]
-> We are creating this master machine because we will configure Jenkins master, eksctl, EKS cluster creation from here.
-
-Install & Configure Docker by using below command, "NewGrp docker" will refresh the group config hence no need to restart the EC2 machine.
-
-```bash
-sudo apt-get update
+  GH -->|poll or trigger| M
+  M -->|runs jobs on| W
+  W -->|push images| ECR
+  W -->|commit new image tag| GH
+  GH -->|ArgoCD polls Git| ARGO
+  ARGO -->|apply manifests| NS
+  ECR -->|nodes pull images| NS
+  User[Browser] -->|NodePort 31000| FE
+  User -->|NodePort 31100| BE
+  FE --> BE
+  BE --> MG
+  BE --> RD
+  MON -.->|scrapes metrics| NS
+  MON -->|email alerts| Mail[Gmail SMTP]
 ```
-```bash
-sudo apt-get install docker.io -y
-sudo usermod -aG docker ubuntu && newgrp docker
-```
-#
-- <b id="Jenkins">Install and configure Jenkins (Master machine)</b>
-```bash
-sudo apt update -y
-sudo apt install fontconfig openjdk-21-jre -y
 
-sudo wget -O /etc/apt/keyrings/jenkins-keyring.asc \
-  https://pkg.jenkins.io/debian-stable/jenkins.io-2026.key
-  
-echo "deb [signed-by=/etc/apt/keyrings/jenkins-keyring.asc]" \
-  https://pkg.jenkins.io/debian-stable binary/ | sudo tee \
-  /etc/apt/sources.list.d/jenkins.list > /dev/null
-  
+### How a change reaches production
+
+```mermaid
+sequenceDiagram
+  participant D as Developer
+  participant G as GitHub
+  participant CI as Jenkins CI (worker)
+  participant R as Amazon ECR
+  participant CD as Jenkins CD
+  participant A as ArgoCD
+  participant K as EKS cluster
+
+  D->>G: push code
+  D->>CI: start Wanderlust-CI (or automatic trigger)
+  CI->>CI: Trivy, OWASP, SonarQube, quality gate
+  CI->>CI: build backend and frontend images
+  CI->>R: push images tagged with the build tag
+  CI->>CD: start Wanderlust-CD with the same tags
+  CD->>G: commit new image tags in kubernetes/*.yaml
+  A->>G: poll for changes (about every 3 minutes)
+  A->>K: apply the new manifests
+  K->>R: pull the new images
+  K->>K: rolling update of the pods
+```
+
+**The key idea:** the CD job never touches the cluster. It only changes files in Git. ArgoCD compares Git with the cluster and makes the cluster match. Git is the single source of truth, every deployment is a commit, and a rollback is `git revert`.
+
+---
+
+## 3. Technology stack
+
+| Layer | Tool | Role |
+|---|---|---|
+| Application | React (Vite, TypeScript), Node.js, Express, MongoDB, Redis | The blog: UI, REST API, database and cache |
+| Containers | Docker | Packages each part as an image |
+| Registry | Amazon ECR | Stores the built images |
+| IaC | Terraform | Creates all AWS resources |
+| CI | Jenkins (master and worker) | Runs the pipelines |
+| Pipeline library | Jenkins shared library | Reusable steps: checkout, scans, build, push |
+| Security scans | Trivy, OWASP Dependency-Check | Known-vulnerable packages and misconfigurations |
+| Code quality | SonarQube | Static analysis and a quality gate |
+| Orchestration | Amazon EKS (Kubernetes 1.35) | Runs the application |
+| GitOps | ArgoCD | Keeps the cluster in sync with Git |
+| Monitoring | Prometheus, Grafana, Alertmanager (Helm chart `kube-prometheus-stack`) | Metrics, dashboards, email alerts |
+
+---
+
+## 4. Repository structure
+
+```
+.
+├── backend/                  Express API, Dockerfile, unit and integration tests
+├── frontend/                 React app (Vite) and Dockerfile
+├── database/                 MongoDB Dockerfile (used by docker-compose)
+├── kubernetes/               Manifests ArgoCD deploys (namespace wanderlust)
+│   ├── backend.yaml          Deployment + NodePort Service (31100)
+│   ├── frontend.yaml         Deployment + NodePort Service (31000)
+│   ├── mongodb.yaml          Deployment + ClusterIP Service
+│   ├── redis.yaml            Deployment + ClusterIP Service
+│   ├── persistentVolume.yaml hostPath volume for MongoDB
+│   └── persistentVolumeClaim.yaml
+├── terraform/                All AWS infrastructure
+│   ├── terraform.tf          Provider and version constraints
+│   ├── variables.tf          Region, sizes, Kubernetes version, my_ip_cidr
+│   ├── ec2.tf                Jenkins master and worker, key pair, security group
+│   ├── iam.tf                IAM roles for the Jenkins machines
+│   ├── eks.tf                EKS cluster, node group, NodePort firewall rule, access entries
+│   ├── ecr.tf                The two ECR repositories
+│   └── outputs.tf            IPs, ECR registry, kubeconfig command
+├── jenkins-shared-library/   Reusable pipeline steps (vars/*.groovy)
+├── Jenkinsfile               CI pipeline
+├── GitOps/Jenkinsfile        CD pipeline (updates image tags in Git)
+├── Automations/              Scripts that write the node IP into the frontend config
+├── docker-compose.yml        Local run of all four containers
+└── docs/screenshots/         Images used by this README
+```
+
+---
+
+## 5. The application
+
+Four containers work together:
+
+```
+Browser ──► frontend (React, port 5173)
+   │
+   └─────► backend (Express, port 8080) ──► MongoDB (27017)   posts and users
+                                      └───► Redis   (6379)    cache of post lists
+```
+
+- **Frontend:** the browser downloads the app from the frontend and then calls the **backend directly** at `http://<node-ip>:31100`. That address is written into the frontend image when it is built, which is why the CI pipeline looks up the node's public IP first.
+- **Backend:** a REST API at `/api/posts` and `/api/auth`. It connects to MongoDB and Redis by Kubernetes service name (`mongo-service`, `redis-service`).
+- **MongoDB:** stores posts and users. The database starts empty and is created on first use.
+- **Redis:** caches post lists. It is optional at start-up: if Redis isn't reachable when the backend starts, the backend runs without a cache.
+
+### Run it locally first
+
+```bash
+git clone https://github.com/vineeth961/Wanderlust-project.git
+cd Wanderlust-project
+
+# local values (do not commit these edits)
+sed -i 's|^VITE_API_PATH=.*|VITE_API_PATH="http://localhost:31100"|' frontend/.env.docker
+sed -i 's|^FRONTEND_URL=.*|FRONTEND_URL="http://localhost:5173"|' backend/.env.docker
+sed -i "s|^JWT_SECRET=.*|JWT_SECRET=\"$(openssl rand -hex 64)\"|" backend/.env.docker
+
+docker compose up --build
+```
+
+Open `http://localhost:5173`. Check `http://localhost:31100/api/posts` returns `[]`. Stop with `docker compose down` and restore the files with `git checkout -- frontend/.env.docker backend/.env.docker`.
+
+---
+
+## 6. Prerequisites
+
+- An AWS account and an IAM user with permissions for EC2, IAM, EKS and ECR (a personal learning account with `AdministratorAccess` and MFA is simplest).
+- On your laptop: `git`, Docker with the compose plugin, AWS CLI v2, Terraform 1.5 or newer.
+- An SSH key pair at `~/.ssh/id_ed25519(.pub)`.
+- A GitHub account and a **fine-grained personal access token** with **Contents: Read and write** on this repository only.
+- A Gmail account with 2-Step Verification, for an **app password** (email alerts).
+- A budget alarm in AWS Billing before you create anything.
+
+> **Region:** everything runs in `ap-southeast-2` (Sydney). Set `export AWS_DEFAULT_REGION=ap-southeast-2`.
+
+---
+
+## 7. Step 1: Infrastructure with Terraform
+
+All AWS resources are in `terraform/`. Terraform reads every `.tf` file in the folder together.
+
+| File | What it creates |
+|---|---|
+| `ec2.tf` | Two Ubuntu 24.04 servers (Jenkins master and worker), an SSH key pair, and a security group that opens SSH (22), Jenkins (8080) and SonarQube (9000) **only to your IP**. |
+| `iam.tf` | One IAM role per Jenkins server. The worker may push to ECR and describe EC2; the master may use `kubectl` and push to ECR. No access keys are stored on any server. |
+| `ecr.tf` | Repositories `wanderlust-backend-beta` and `wanderlust-frontend-beta` (`force_delete` so destroy works with images inside). |
+| `eks.tf` | The EKS control plane, a managed node group (2 nodes), a firewall rule opening NodePorts 30000 to 32767 **to your IP only**, and access entries that make the Jenkins master a cluster admin. |
+
+### Configure and create
+
+```bash
+cd terraform
+cp terraform.tfvars.example terraform.tfvars
+# set your current public IP
+sed -i "s|^my_ip_cidr.*|my_ip_cidr = \"$(curl -s https://checkip.amazonaws.com)/32\"|" terraform.tfvars
+```
+
+If your account is on the AWS Free plan, large default instance types are refused. Add these to `terraform.tfvars` (check what your region offers first):
+
+```
+instance_type      = "m7i-flex.large"
+node_instance_type = "m7i-flex.large"
+```
+
+**Stage 1: only the Jenkins servers** (cheap, so you can set up Jenkins before paying for EKS):
+
+```bash
+terraform init
+terraform apply -target=aws_instance.jenkins_master -target=aws_instance.jenkins_worker
+```
+
+**Stage 2: the cluster, nodes and ECR** (about 15 to 30 minutes):
+
+```bash
+terraform plan      # read it: the line must say "0 to destroy"
+terraform apply
+```
+
+<!-- SCREENSHOT 01: terminal showing "Apply complete!" and the outputs. -->
+![Terraform apply complete](docs/screenshots/01-terraform-apply.png)
+
+<!-- SCREENSHOT 02: AWS console, EC2 instances list (master, worker, two EKS nodes). -->
+![EC2 instances](docs/screenshots/02-aws-ec2-instances.png)
+
+<!-- SCREENSHOT 03: AWS console, EKS cluster "wanderlust" Active, with the node group. -->
+![EKS cluster](docs/screenshots/03-eks-cluster.png)
+
+**Rules that avoid expensive mistakes**
+
+1. **Always read the `Plan:` line before typing `yes`.** Any `destroy` or `must be replaced` on a server you care about means stop. (An early plan wanted to replace both Jenkins servers because a newer Ubuntu image had been published. The `lifecycle { ignore_changes = [ami] }` block in `ec2.tf` prevents that.)
+2. **Your home IP changes.** When SSH, Jenkins or the NodePorts stop answering, update `my_ip_cidr` in `terraform.tfvars` and run `terraform apply`.
+3. **Public IPs of EC2 servers change when you stop and start them.** Use the private IPs between machines. Run `terraform apply -refresh-only` to refresh what `terraform output` shows.
+
+---
+
+## 8. Step 2: Configure Jenkins, the worker and SonarQube
+
+### What the two Jenkins servers do
+
+- **Master (controller):** hosts the Jenkins web page, stores jobs and credentials, and schedules builds. SonarQube also runs here.
+- **Worker (agent, label `Node`):** runs the builds. It has Docker, Trivy and the AWS CLI. Keeping builds on a separate machine protects the master from heavy load, and build code never runs next to the stored secrets.
+
+### Prepare the master (SSH in as `ubuntu`)
+
+```bash
 sudo apt-get update -y
-sudo apt-get install jenkins -y
+sudo apt-get install -y docker.io unzip
+sudo usermod -aG docker ubuntu
+sudo sysctl -w vm.max_map_count=524288
+sudo sysctl -w fs.file-max=131072
+echo 'vm.max_map_count=524288' | sudo tee /etc/sysctl.d/99-sonarqube.conf
+# log out and back in so the docker group applies
 ```
-- <b>Now, access Jenkins Master on the browser on port 8080 and configure it</b>.
-#
-- <b id="EKS">Create EKS Cluster on AWS (Master machine)</b>
-  - IAM user with **access keys and secret access keys**
-  - AWSCLI should be configured (<a href="https://github.com/DevMadhup/DevOps-Tools-Installations/blob/main/AWSCLI/AWSCLI.sh">Setup AWSCLI</a>)
-  ```bash
-  curl "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o "awscliv2.zip"
-  sudo apt install unzip
-  unzip awscliv2.zip
-  sudo ./aws/install
-  aws configure
-  ```
 
-  - Install **kubectl** (Master machine)(<a href="https://github.com/DevMadhup/DevOps-Tools-Installations/blob/main/Kubectl/Kubectl.sh">Setup kubectl </a>)
-  ```bash
-  curl -LO "https://dl.k8s.io/release/$(curl -L -s https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
-  chmod +x ./kubectl
-  sudo mv ./kubectl /usr/local/bin
-  kubectl version --client
-  ```
-
-  - Install **eksctl** (Master machine) (<a href="https://github.com/DevMadhup/DevOps-Tools-Installations/blob/main/eksctl%20/eksctl.sh">Setup eksctl</a>)
-  ```bash
-  curl --silent --location "https://github.com/eksctl-io/eksctl/releases/latest/download/eksctl_$(uname -s)_amd64.tar.gz" | tar xz -C /tmp
-  sudo mv /tmp/eksctl /usr/local/bin
-  eksctl version
-  ```
-  
-  - <b>Create EKS Cluster (Master machine)</b>
-  ```bash
-  eksctl create cluster --name=wanderlust \
-                      --region=ap-southeast-2 \
-                      --version=1.35 \
-                      --without-nodegroup
-  ```
-  - <b>Associate IAM OIDC Provider (Master machine)</b>
-  ```bash
-  eksctl utils associate-iam-oidc-provider \
-    --region ap-southeast-2 \
-    --cluster wanderlust \
-    --approve
-  ```
-  - <b>Create Nodegroup (Master machine)</b>
-  ```bash
-  eksctl create nodegroup --cluster=wanderlust \
-                       --region=ap-southeast-2 \
-                       --name=wanderlust \
-                       --node-type=m7i-flex.large \
-                       --nodes=2 \
-                       --nodes-min=2 \
-                       --nodes-max=2 \
-                       --node-volume-size=29 \
-                       --ssh-access \
-                       --ssh-public-key=eks-nodegroup-key 
-  ```
-> [!Note]
->  Make sure the ssh-public-key "eks-nodegroup-key is available in your aws account"
-#
-- <b id="Jenkins-worker">Setting up jenkins worker node</b>
-  - Create a new EC2 instance (Jenkins Worker) with 2CPU, 8GB of RAM (t2.large) and 29 GB of storage and install java on it
-  ```bash
-  sudo apt update -y
-  sudo apt install fontconfig openjdk-17-jre -y
-  ```
-  - Create an IAM role with <mark>administrator access</mark> attach it to the jenkins worker node <mark>Select Jenkins worker node EC2 instance --> Actions --> Security --> Modify IAM role</mark>
-  ![image](https://github.com/user-attachments/assets/1a9060db-db11-40b7-86f0-47a65e8ed68b)
-
-  - Configure AWSCLI (<a href="https://github.com/DevMadhup/DevOps-Tools-Installations/blob/main/AWSCLI/AWSCLI.sh">Setup AWSCLI</a>)
-  ```bash
-  sudo su
-  ```
-  ```bash
-  curl "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o "awscliv2.zip"
-  sudo apt install unzip
-  unzip awscliv2.zip
-  sudo ./aws/install
-  aws configure
-  ```
-#
-  - <b>generate ssh keys (Master machine) to setup jenkins master-slave</b>
-  ```bash
-  ssh-keygen
-  ```
-  ![image](https://github.com/user-attachments/assets/0c8ecb74-1bc5-46f9-ad55-1e22e8092198)
-#
-  - <b>Now move to directory where your ssh keys are generated and copy the content of public key and paste to authorized_keys file of the Jenkins worker node.</b>
-#
-  - <b>Now, go to the jenkins master and navigate to <mark>Manage jenkins --> Nodes</mark>, and click on Add node </b>
-    - <b>name:</b> Node
-    - <b>type:</b> permanent agent
-    - <b>Number of executors:</b> 2
-    - Remote root directory
-    - <b>Labels:</b> Node
-    - <b>Usage:</b> Only build jobs with label expressions matching this node
-    - <b>Launch method:</b> Via ssh
-    - <b>Host:</b> \<public-ip-worker-jenkins\>
-    - <b>Credentials:</b> <mark>Add --> Kind: ssh username with private key --> ID: Worker --> Description: Worker --> Username: root --> Private key: Enter directly --> Add Private key</mark>
-    - <b>Host Key Verification Strategy:</b> Non verifying Verification Strategy
-    - <b>Availability:</b> Keep this agent online as much as possible
-#
-  - And your jenkins worker node is added
-  ![image](https://github.com/user-attachments/assets/cab93696-a4e2-4501-b164-8287d7077eef)
-
-# 
-- <b id="docker">Install docker (Jenkins Worker)</b>
+Install Jenkins (Java 21 plus the Jenkins apt repository), then start SonarQube. The `-e SONAR_VALIDATEWEBHOOKS=false` setting is needed because SonarQube otherwise refuses a webhook that points to a private IP:
 
 ```bash
-sudo apt install docker.io -y
-sudo usermod -aG docker ubuntu && newgrp docker
+docker run -d --name sonarqube --restart unless-stopped -p 9000:9000 \
+  -e SONAR_VALIDATEWEBHOOKS=false \
+  -v sonarqube_data:/opt/sonarqube/data \
+  -v sonarqube_extensions:/opt/sonarqube/extensions \
+  -v sonarqube_logs:/opt/sonarqube/logs \
+  sonarqube:community
 ```
-#
-- <b id="Sonar">Install and configure SonarQube (Master machine)</b>
+
+> Tip: when pasting many commands into a terminal, put them in a script and run the script. Package installs can prompt for input and swallow the rest of a pasted block.
+
+### Prepare the worker
+
+Install Java 21, Docker, `git`, `unzip`, the AWS CLI v2 and Trivy, add `ubuntu` to the `docker` group, and create `~/jenkins`. Verify it can reach AWS with its own role (no keys):
+
 ```bash
-docker run -itd --name SonarQube-Latest -p 9000:9000 sonarqube:26.11.0.134175-community
+aws sts get-caller-identity     # the ARN should contain assumed-role/wanderlust-jenkins-worker
 ```
-#
-- <b id="Trivy">Install Trivy (Jenkins Worker)</b>
+
+### Connect the worker to Jenkins
+
+1. On the master create a key pair for the agent connection, then add its **public** line to `~/.ssh/authorized_keys` of the `ubuntu` user on the worker.
+2. In Jenkins add a credential: kind **SSH Username with private key**, ID `worker-ssh`, username `ubuntu`, and the private key.
+3. **Manage Jenkins → Nodes → New node**: name `worker`, Permanent Agent, 2 executors, remote root `/home/ubuntu/jenkins`, label **`Node`**, launch via SSH to the worker's **private IP**, credential `worker-ssh`, host key strategy *Non verifying* (acceptable inside a private network for a lab).
+
+<!-- SCREENSHOT 05: Manage Jenkins > Nodes showing "worker" online. -->
+![Jenkins worker online](docs/screenshots/05-jenkins-nodes.png)
+
+### Plugins and tools
+
+Plugins: **OWASP Dependency-Check**, **SonarQube Scanner**, **Pipeline: Stage View**, **Email Extension** (optional).
+
+Under **Manage Jenkins → Tools**, create (names must match exactly, because the pipelines use them):
+
+| Tool | Name | Notes |
+|---|---|---|
+| SonarQube Scanner | `Sonar` | Install automatically |
+| Dependency-Check | `dc` | Install automatically from github.com, choose the newest version |
+| Git | `Default` | Normally already present |
+
+### SonarQube
+
+1. Open `http://<master-public-ip>:9000`, log in as `admin` and set a new password.
+2. Create a token (**My Account → Security**). A *User token* is the safest choice if a *Global analysis token* is refused with HTTP 401.
+3. **Administration → Configuration → Webhooks → Create**: name `jenkins`, URL `http://<master-private-ip>:8080/sonarqube-webhook/` (private IP, trailing slash). Without this webhook the quality-gate stage waits until it times out.
+
+<!-- SCREENSHOT 08: SonarQube project "wanderlust" with the Quality Gate result. -->
+![SonarQube dashboard](docs/screenshots/08-sonarqube-dashboard.png)
+
+### Jenkins credentials
+
+| ID | Kind | Holds | Used by |
+|---|---|---|---|
+| `worker-ssh` | SSH private key | The agent key | Master logging in to the worker |
+| `Github-cred` | Username + password | GitHub username and fine-grained token (Contents: read/write) | CD job pushing the tag commit |
+| `Sonar-token` | Secret text | SonarQube token | The SonarQube server entry |
+| `jwt-secret` | Secret text | Output of `openssl rand -hex 64` | Injected into the backend image build |
+| `nvd-api-key` *(optional)* | Secret text | Free NVD API key | OWASP Dependency-Check |
+
+<!-- SCREENSHOT 06: Credentials list. IDs are fine to show; secrets are masked by Jenkins. -->
+![Jenkins credentials](docs/screenshots/06-jenkins-credentials.png)
+
+### Jenkins system settings
+
+**Manage Jenkins → System**:
+
+- **SonarQube servers → Add**: name `Sonar`, URL `http://<master-private-ip>:9000`, token credential `Sonar-token`.
+- **Global Trusted Pipeline Libraries → Add**: name `Shared`, default version `main`, Modern SCM → Git, repository `https://github.com/vineeth961/Wanderlust-project.git`, **Library Path** `jenkins-shared-library`.
+
+<!-- SCREENSHOT 07: the SonarQube server entry and the Shared library entry in System settings. -->
+![Jenkins system configuration](docs/screenshots/07-jenkins-global-config.png)
+
+### The shared library
+
+Every file in `jenkins-shared-library/vars/` is one reusable pipeline step. The file name is the command:
+
+| Command | What it does |
+|---|---|
+| `code_checkout(url, branch)` | Clones the repository |
+| `trivy_scan()` | `trivy fs .` scan of the files |
+| `owasp_dependency()` | Dependency-Check with the `dc` tool, non-blocking (`catchError`) |
+| `sonarqube_analysis(server, name, key)` | Runs `sonar-scanner` through `withSonarQubeEnv` |
+| `sonarqube_code_quality()` | Waits for the quality-gate result (needs the webhook) |
+| `docker_build(image, tag, registry)` | `docker build -t registry/image:tag .` |
+| `docker_push(image, tag, registry)` | Logs in to ECR using the worker's IAM role and pushes |
+
+Test the setup with two throw-away jobs: a Freestyle job restricted to label `Node` that runs `hostname; docker version; trivy --version; aws sts get-caller-identity`, and a Pipeline job that calls `@Library('Shared') _` and `code_checkout(...)`.
+
+---
+
+## 9. Step 3: Connect to the cluster and deploy by hand
+
+Deploying manually first shows what the pipelines will automate later.
+
+On the Jenkins master (it authenticates with its IAM role, no keys):
+
 ```bash
-sudo apt-get install wget apt-transport-https gnupg lsb-release -y
-wget -qO - https://aquasecurity.github.io/trivy-repo/deb/public.key | gpg --dearmor | sudo tee /usr/share/keyrings/trivy.gpg > /dev/null
-echo "deb [signed-by=/usr/share/keyrings/trivy.gpg] https://aquasecurity.github.io/trivy-repo/deb generic main" | sudo tee /etc/apt/sources.list.d/trivy.list
-sudo apt-get update -y
-sudo apt-get install trivy -y
+curl -LO "https://dl.k8s.io/release/$(curl -L -s https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
+chmod +x kubectl && sudo mv kubectl /usr/local/bin/
+aws eks update-kubeconfig --name wanderlust --region ap-southeast-2
+kubectl get nodes -o wide
 ```
-#
-- <b id="Argo">Install and Configure ArgoCD (Master Machine)</b>
-  - <b>Create argocd namespace</b>
-  ```bash
-  kubectl create namespace argocd
-  ```
-  - <b>Apply argocd manifest</b>
-  ```bash
-  # Apply the Argo CD manifest using client-side apply (showing any issue use server-side instead of client-side)
-  kubectl apply -n argocd -f https://raw.githubusercontent.com/argoproj/argo-cd/stable/manifests/install.yaml
-  # Apply the Argo CD manifest using server-side apply
-  kubectl apply --server-side --force-conflicts -n argocd -f https://raw.githubusercontent.com/argoproj/argo-cd/stable/manifests/install.yaml
-  ```
-  - <b>Make sure all pods are running in argocd namespace</b>
-  ```bash
-  watch kubectl get pods -n argocd
-  ```
-  - <b>Install argocd CLI</b>
-  ```bash
-  sudo curl --silent --location -o /usr/local/bin/argocd https://github.com/argoproj/argo-cd/releases/latest/download/argocd-linux-amd64
-  ```
-  - <b>Provide executable permission</b>
-  ```bash
-  sudo chmod +x /usr/local/bin/argocd
-  ```
-  - <b>Check argocd services</b>
-  ```bash
-  kubectl get svc -n argocd
-  ```
-  - <b>Change argocd server's service from ClusterIP to NodePort</b>
-  ```bash
-  kubectl patch svc argocd-server -n argocd -p '{"spec": {"type": "NodePort"}}'
-  ```
-  - <b>Confirm service is patched or not</b>
-  ```bash
-  kubectl get svc -n argocd
-  ```
-  - <b> Check the port where ArgoCD server is running and expose it on security groups of a worker node</b>
-  ![image](https://github.com/user-attachments/assets/a2932e03-ebc7-42a6-9132-82638152197f)
-  - <b>Access it on browser, click on advance and proceed with</b>
-  ```bash
-  <public-ip-worker>:<port>
-  ```
-  ![image](https://github.com/user-attachments/assets/29d9cdbd-5b7c-44b3-bb9b-1d091d042ce3)
-  ![image](https://github.com/user-attachments/assets/08f4e047-e21c-4241-ba68-f9b719a4a39a)
-  ![image](https://github.com/user-attachments/assets/1ffa85c3-9055-49b4-aab0-0947b95f0dd2)
-  - <b>Fetch the initial password of argocd server</b>
-  ```bash
-  kubectl -n argocd get secret argocd-initial-admin-secret -o jsonpath="{.data.password}" | base64 -d; echo
-  ```
-  - <b>Username: admin</b>
-  - <b> Now, go to <mark>User Info</mark> and update your argocd password
-#
-## Steps to add email notification
-- <b id="Mail">Go to your Jenkins Master EC2 instance and allow 465 port number for SMTPS</b>
-#
-- <b>Now, we need to generate an application password from our gmail account to authenticate with jenkins</b>
-  - <b>Open gmail and go to <mark>Manage your Google Account --> Security</mark></b>
-> [!Important]
-> Make sure 2 step verification must be on
 
-  ![image](https://github.com/user-attachments/assets/5ab9dc9d-dcce-4f9d-9908-01095f1253cb)
+<!-- SCREENSHOT 13a: kubectl get nodes -o wide and kubectl get pods -A. -->
+![Cluster nodes and system pods](docs/screenshots/13-kubectl-pods.png)
 
-  - <b>Search for <mark>App password</mark> and create a app password for jenkins</b>
-  ![image](https://github.com/user-attachments/assets/701752da-7703-4685-8f06-fe1f65dd1b9c)
-  ![image](https://github.com/user-attachments/assets/adc8d8c0-8be4-4319-9042-4115abb5c6fc)
-  
-#
-- <b> Once, app password is create and go back to jenkins <mark>Manage Jenkins --> Credentials</mark> to add username and password for email notification</b>
-![image](https://github.com/user-attachments/assets/2a42ec62-87c8-43c8-a034-7be0beb8824e)
+### Kubernetes concepts used
 
-# 
-- <b> Go back to <mark>Manage Jenkins --> System</mark> and search for <mark>Extended E-mail Notification</mark></b>
-![image](https://github.com/user-attachments/assets/bac81e24-bb07-4659-a251-955966feded8)
-#
-- <b>Scroll down and search for <mark>E-mail Notification</mark> and setup email notification</b>
-> [!Important]
-> Enter your gmail password which we copied recently in password field <mark>E-mail Notification --> Advance</mark>
+| Concept | Where it appears |
+|---|---|
+| **Deployment** | Keeps the requested number of pods running and performs rolling updates when the `image:` line changes. |
+| **Service (ClusterIP)** | `mongo-service` and `redis-service`: stable internal DNS names, reachable only inside the cluster. |
+| **Service (NodePort)** | `frontend-service` on 31000 and `backend-service` on 31100: a port opened on every node. |
+| **Namespace** | `wanderlust` groups the application. |
+| **PersistentVolume / Claim** | MongoDB's `hostPath` volume at `/data/db` on a node's disk. |
+| **DNS** | The backend connects to `mongodb://mongo-service/wanderlust`; cluster DNS resolves the name. |
 
-![image](https://github.com/user-attachments/assets/14e254fc-1400-457e-b3f4-046404b66950)
-![image](https://github.com/user-attachments/assets/7be70b3a-b0dc-415c-838a-b1c6fd87c182)
-![image](https://github.com/user-attachments/assets/cffb6e1d-4838-483e-97e0-6851c204ab21)
+### Build and push the first images, then apply
 
-#
-## Steps to implement the project:
-- <b>Go to Jenkins Master and click on <mark> Manage Jenkins --> Plugins --> Available plugins</mark> install the below plugins:</b>
-  - OWASP
-  - SonarQube Scanner
-  - Docker
-  - Pipeline: Stage View
-  - Blue Ocean
-#
-- <b id="Owasp">Configure OWASP, move to <mark>Manage Jenkins --> Plugins --> Available plugins</mark> (Jenkins Worker)</b>
-![image](https://github.com/user-attachments/assets/da6a26d3-f742-4ea8-86b7-107b1650a7c2)
-
-- <b id="Sonar">After OWASP plugin is installed, Now move to <mark>Manage jenkins --> Tools</mark> (Jenkins Worker)</b>
-![image](https://github.com/user-attachments/assets/3b8c3f20-202e-4864-b3b6-b48d7a604ee8)
-#
-- <b>Login to SonarQube server and create the credentials for jenkins to integrate with SonarQube</b>
-  - Navigate to <mark>Administration --> Security --> Users --> Token</mark>
-  ![image](https://github.com/user-attachments/assets/86ad8284-5da6-4048-91fe-ac20c8e4514a)
-  ![image](https://github.com/user-attachments/assets/6bc671a5-c122-45c0-b1f0-f29999bbf751)
-  ![image](https://github.com/user-attachments/assets/e748643a-e037-4d4c-a9be-944995979c60)
-
-#
-- <b>Now, go to <mark> Manage Jenkins --> credentials</mark> and add Sonarqube credentials:</b>
-![image](https://github.com/user-attachments/assets/0688e105-2170-4c3f-87a3-128c1a05a0b8)
-#
-- <b>Go to <mark> Manage Jenkins --> Tools</mark> and search for SonarQube Scanner installations:</b>
-![image](https://github.com/user-attachments/assets/2fdc1e56-f78c-43d2-914a-104ec2c8ea86)
-#
-- <b> Go to <mark> Manage Jenkins --> credentials</mark> and add Github credentials to push updated code from the pipeline:</b>
-![image](https://github.com/user-attachments/assets/4d0c1a47-621e-4aa2-a0b1-71927fcdaef4)
-> [!Note]
-> While adding github credentials add Personal Access Token in the password field.
-#
-- <b>Go to <mark> Manage Jenkins --> System</mark> and search for SonarQube installations:</b>
-![image](https://github.com/user-attachments/assets/ae866185-cb2b-4e83-825b-a125ec97243a)
-#
-- <b>Now again, Go to <mark> Manage Jenkins --> System</mark> and search for Global Trusted Pipeline Libraries:</b
-![image](https://github.com/user-attachments/assets/874b2e03-49b9-4c26-9b0f-bd07ce70c0f1)
-![image](https://github.com/user-attachments/assets/1ca83b43-ce85-4970-941d-9a819ce4ecfd)
-#
-- <b>Login to SonarQube server, go to <mark>Administration --> Webhook</mark> and click on create </b>
-![image](https://github.com/user-attachments/assets/16527e72-6691-4fdf-a8d2-83dd27a085cb)
-![image](https://github.com/user-attachments/assets/a8b45948-766a-49a4-b779-91ac3ce0443c)
-#
-- <b>Now, go to github repository and under <mark>Automations</mark> directory update the <mark>instance-id</mark> field on both the <mark>updatefrontendnew.sh updatebackendnew.sh</mark> with the k8s worker's instance id</b>
-![image](https://github.com/user-attachments/assets/3cb044b4-df88-4d68-bf7c-775cf78d5bf2)
-#
-- <b>Navigate to <mark> Manage Jenkins --> credentials</mark> and add credentials for docker login to push docker image:</b>
-![image](https://github.com/user-attachments/assets/1a8287fc-b205-4156-8342-3f660f15e8fa)
-#
-- <b>Create a <mark>Wanderlust-CI</mark> pipeline</b>
-![image](https://github.com/user-attachments/assets/55c7b611-3c20-445f-a49c-7d779894e232)
-
-#
-- <b>Create one more pipeline <mark>Wanderlust-CD</mark></b>
-![image](https://github.com/user-attachments/assets/23f84a93-901b-45e3-b4e8-a12cbed13986)
-![image](https://github.com/user-attachments/assets/ac79f7e6-c02c-4431-bb3b-5c7489a93a63)
-![image](https://github.com/user-attachments/assets/46a5937f-e06e-4265-ac0f-42543576a5cd)
-#
-- <b>Provide permission to docker socket so that docker build and push command do not fail (Jenkins Worker)</b>
 ```bash
-chmod 777 /var/run/docker.sock
+# on the master: clone the repo, then write the node IP and a JWT secret into the config
+NODE_IP=$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="ExternalIP")].address}')
+sed -i "s|^VITE_API_PATH=.*|VITE_API_PATH=\"http://${NODE_IP}:31100\"|" frontend/.env.docker
+sed -i "s|^FRONTEND_URL=.*|FRONTEND_URL=\"http://${NODE_IP}:31000\"|" backend/.env.docker
+sed -i "s|^JWT_SECRET=.*|JWT_SECRET=\"$(openssl rand -hex 64)\"|" backend/.env.docker
+
+REGISTRY=<ACCOUNT_ID>.dkr.ecr.ap-southeast-2.amazonaws.com
+aws ecr get-login-password --region ap-southeast-2 | docker login --username AWS --password-stdin $REGISTRY
+docker build -t $REGISTRY/wanderlust-backend-beta:v1 backend
+docker build -t $REGISTRY/wanderlust-frontend-beta:v1 frontend
+docker push $REGISTRY/wanderlust-backend-beta:v1
+docker push $REGISTRY/wanderlust-frontend-beta:v1
+
+kubectl create namespace wanderlust
+kubectl apply -f kubernetes/
+kubectl get pods -n wanderlust -w
 ```
-![image](https://github.com/user-attachments/assets/e231c62a-7adb-4335-b67e-480758713dbf)
-#
-- <b> Go to Master Machine and add our own eks cluster to argocd for application deployment using cli</b>
-  - <b>Login to argoCD from CLI</b>
-  ```bash
-   argocd login <node-public-ip>:<argocd-nodeport> --username admin
-  ```
-> [!Tip]
-> <node-public-ip>:<argocd-nodeport> --> This should be your argocd url
 
-  ![image](https://github.com/user-attachments/assets/7d05e5ca-1a16-4054-a321-b99270ca0bf9)
+Open `http://<node-public-ip>:31000`. The home page shows grey placeholders until the first post exists; use **Create post** to add one. Do not commit the edited `.env.docker` files.
 
-  - <b>Check how many clusters are available in argocd </b>
-  ```bash
-  argocd cluster list
-  ```
-  ![image](https://github.com/user-attachments/assets/76fe7a45-e05c-422d-9652-bdaee02d630f)
-  - <b>Get your cluster name</b>
-  ```bash
-  kubectl config get-contexts
-  ```
-  ![image](https://github.com/user-attachments/assets/4cab99aa-cef3-45f6-9150-05004c2f09f8)
-  - <b>Add your cluster to argocd</b>
-  ```bash
-  argocd cluster add Wanderlust@wanderlust.ap-southeast-2.eksctl.io --name wanderlust-eks-cluster
-  ```
-  > [!Tip]
-  > Wanderlust@wanderlust.ap-southeast-2.eksctl.io --> This should be your EKS Cluster Name.
+Before handing over to ArgoCD, remove the manual deployment: `kubectl delete namespace wanderlust`.
 
-  ![image](https://github.com/user-attachments/assets/0f36aafd-bab9-4ef8-ba5d-3eb56d850604)
-  - <b> Once your cluster is added to argocd, go to argocd console <mark>Settings --> Clusters</mark> and verify it</b>
-  ![image](https://github.com/user-attachments/assets/4490b632-19fd-4499-a341-fabf8488d13c)
-#
-- <b>Go to <mark>Settings --> Repositories</mark> and click on <mark>Connect repo</mark> </b>
-![image](https://github.com/user-attachments/assets/cc8728e5-546b-4c46-bd4c-538f4cd6a63d)
-![image](https://github.com/user-attachments/assets/eb3646e2-db84-4439-a11a-d4168080d9cc)
-![image](https://github.com/user-attachments/assets/a07f8703-5ef3-4524-aaa7-39a139335eb7)
-> [!Note]
-> Connection should be successful
+<!-- SCREENSHOT 14b: a post created through "Create post", visible on the home page. -->
 
-- <b>Now, go to <mark>Applications</mark> and click on <mark>New App</mark></b>
+---
 
-![image](https://github.com/user-attachments/assets/ec2d7a51-d78f-4947-a90b-258944ad59a2)
+## 10. Step 4: The CI pipeline
 
-> [!Important]
-> Make sure to click on the <mark>Auto-Create Namespace</mark> option while creating argocd application
+Create a Jenkins **Pipeline** job named **`Wanderlust-CI`**: *Pipeline script from SCM*, Git, this repository, branch `*/main`, script path `Jenkinsfile`. Set `INSTANCE_ID` in the Jenkinsfile's `environment` block to the instance ID of one EKS node (the pipeline asks AWS for that node's public IP and writes it into the frontend image):
 
-![image](https://github.com/user-attachments/assets/55dcd3c2-5424-4efb-9bee-1c12bbf7f158)
-![image](https://github.com/user-attachments/assets/3e2468ff-8cb2-4bda-a8cc-0742cd6d0cae)
-
-- <b>Congratulations, your application is deployed on AWS EKS Cluster</b>
-![image](https://github.com/user-attachments/assets/bc2d9680-fe00-49f9-81bf-93c5595c20cc)
-![image](https://github.com/user-attachments/assets/1ea9d486-656e-40f1-804d-2651efb54cf6)
-- <b>Open port 31000 and 31100 on worker node and Access it on browser</b>
 ```bash
-<worker-public-ip>:31000
-```
-![image](https://github.com/user-attachments/assets/a4b2a4b4-e1aa-4b22-ac6b-f40003d0723a)
-![image](https://github.com/user-attachments/assets/06f9f1c8-094d-4d9f-a9d8-256fb18a9ae4)
-![image](https://github.com/user-attachments/assets/64394f90-8610-44c0-9f63-c3a21eb78f55)
-- <b>Email Notification</b>
-![image](https://github.com/user-attachments/assets/0ab1ef47-f939-4618-8651-6aa9274721f4)
-
-#
-## How to monitor EKS cluster, kubernetes components and workloads using prometheus and grafana via HELM (On Master machine)
-- <p id="Monitor">Install Helm Chart</p>
-```bash
-curl -fsSL -o get_helm.sh https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3
-```
-```bash
-chmod 700 get_helm.sh
-```
-```bash
-./get_helm.sh
+kubectl get nodes -o jsonpath='{.items[0].spec.providerID}' | awk -F/ '{print $NF}'
 ```
 
-#
--  Add Helm Stable Charts for Your Local Client
+Jenkins learns a pipeline's parameters only after the job has run once. Run **Build Now** once (it may stop at *Validate Parameters*), then use **Build with Parameters**.
+
+### Stages in order
+
+| # | Stage | What happens | Protects against |
+|---|---|---|---|
+| 1 | Validate Parameters | Chooses the image tags (typed, or `build-<number>`) | Unversioned releases |
+| 2 | Workspace cleanup | Wipes the worker's workspace | Leftovers from old builds |
+| 3 | Git: Code Checkout | Clones `main` through the shared library | n/a |
+| 4 | Trivy: Filesystem scan | Scans files for vulnerable packages, bad config, leaked secrets | Known CVEs, committed secrets |
+| 5 | OWASP: Dependency check | Compares dependencies with the NVD database (needs a free NVD API key to work; non-blocking) | Vulnerable libraries |
+| 6 | SonarQube: Code Analysis | Sends the code to SonarQube | Bugs, code smells, security hotspots |
+| 7 | SonarQube: Quality Gate | Waits for SonarQube's verdict through the webhook | Poor-quality code |
+| 8 | Exporting environment variables | In parallel: writes the node IP into `frontend/.env.docker`; injects the `jwt-secret` into `backend/.env.docker` | Images that don't know the API address; secrets in Git |
+| 9 | Docker: Build Images | Builds backend and frontend images | Broken code |
+| 10 | Docker: Push to ECR | Logs in with the worker's IAM role and pushes both images | n/a |
+| 11 | Post actions | Archives reports and starts `Wanderlust-CD` with the same tags | n/a |
+
+<!-- SCREENSHOT 09: Wanderlust-CI Stage View, all stages green (OWASP may be yellow). -->
+![CI stage view](docs/screenshots/09-ci-stage-view.png)
+
+<!-- SCREENSHOT 04: ECR repositories with the pushed image tags. -->
+![ECR images](docs/screenshots/04-ecr-repositories.png)
+
+<!-- SCREENSHOT 20 (optional): the Trivy report excerpt or the Console log of the Trivy stage. -->
+
+### Optional: make CI start by itself
+
+The original design uses a button. GitHub cannot call a Jenkins server that only allows your own IP, so use **polling**: Jenkins asks GitHub for new commits every couple of minutes.
+
+1. In the CI job, add the Git behaviour **Polling ignores commits in certain paths** with excluded region `kubernetes/.*`, so the CD job's own commits do not start another build (otherwise CI and CD would loop forever).
+2. Add `triggers { pollSCM('H/2 * * * *') }` to the Jenkinsfile and let the tag default to `build-${BUILD_NUMBER}` when no tag is typed.
+
+### Honest note about the tests
+
+The backend's `npm run test` step runs inside `docker build`. Its integration tests need a MongoDB that does not exist at build time, so several fail, and `tests/teardown.js` calls `process.exit(0)`, which forces a success exit code. <!-- CHECK: if you fixed the test gate (for example by running only unit tests and removing the forced exit), replace this paragraph with what you did. -->
+
+---
+
+## 11. Step 5: The CD pipeline and GitOps with ArgoCD
+
+### The CD job
+
+Create **`Wanderlust-CD`**: same settings, script path `GitOps/Jenkinsfile`. Create it **before** CI, because CI starts it by name.
+
+What it does:
+
+1. Validates that both image tags were given.
+2. Checks out the repository.
+3. Rewrites the `image:` lines in `kubernetes/backend.yaml` and `kubernetes/frontend.yaml` with `sed`.
+4. Commits as `jenkins` and pushes to `main` with the `Github-cred` credential.
+5. <!-- CHECK: adjust to your Jenkinsfile --> Runs a post-deployment **health check** (`HEALTH CHECK PASSED` or `FAILED`). If it fails, the job **reverts the tag commit**, which makes ArgoCD roll the cluster back to the previous images.
+
+<!-- SCREENSHOT 10: Wanderlust-CD Stage View including the health check stage. -->
+![CD stage view](docs/screenshots/10-cd-stage-view.png)
+
+<!-- SCREENSHOT 11: GitHub commit made by Jenkins that changes the image tags. -->
+![Commit from Jenkins](docs/screenshots/11-github-cd-commit.png)
+
+### Install ArgoCD
+
 ```bash
-helm repo add stable https://charts.helm.sh/stable
+kubectl create namespace argocd
+kubectl apply --server-side --force-conflicts -n argocd \
+  -f https://raw.githubusercontent.com/argoproj/argo-cd/stable/manifests/install.yaml
+kubectl patch svc argocd-server -n argocd -p '{"spec": {"type": "NodePort"}}'
+kubectl get svc argocd-server -n argocd           # use the port mapped to 443
+kubectl -n argocd get secret argocd-initial-admin-secret -o jsonpath='{.data.password}' | base64 -d; echo
 ```
 
-#
-- Add Prometheus Helm Repository
+Open `https://<node-public-ip>:<https-nodeport>` (accept the self-signed certificate warning) and log in as `admin`. Because ArgoCD runs *inside* the cluster it manages, the built-in destination `https://kubernetes.default.svc` works and no extra cluster registration is needed.
+
+### Create the application
+
+```bash
+cat <<'EOF' | kubectl apply -f -
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: wanderlust
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/vineeth961/Wanderlust-project.git
+    targetRevision: main
+    path: kubernetes
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: wanderlust
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+EOF
+```
+
+- **automated** sync applies Git changes without a click.
+- **prune** deletes cluster resources that were removed from Git.
+- **selfHeal** reverts manual changes made directly in the cluster.
+
+Check it:
+
+```bash
+kubectl get applications -n argocd        # Synced and Healthy
+kubectl get deploy -n wanderlust -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.spec.template.spec.containers[0].image}{"\n"}{end}'
+```
+
+<!-- SCREENSHOT 12: ArgoCD application tree, Synced and Healthy. -->
+![ArgoCD application](docs/screenshots/12-argocd-app.png)
+
+<!-- SCREENSHOT 13b: kubectl output showing the :vN image tags and running pods. -->
+
+---
+
+## 12. Step 6: Monitoring and email alerts
+
+Install the `kube-prometheus-stack` Helm chart on the Jenkins master. It bundles **Prometheus** (collects metrics), **Grafana** (dashboards), **Alertmanager** (sends alerts), **kube-state-metrics** (object state such as replicas) and **node-exporter** (machine metrics).
+
+### 1. Create the values file
+
+Create `~/monitoring-values.yaml` on the master. **Never commit the real file**: it holds a Gmail app password. Replace the three `YOUR_EMAIL` entries and `YOUR_APP_PASSWORD`:
+
+```yaml
+grafana:
+  service: {type: NodePort, nodePort: 32000}
+prometheus:
+  service: {type: NodePort, nodePort: 32090}
+  prometheusSpec: {retention: 2d}
+alertmanager:
+  service: {type: NodePort, nodePort: 32093}
+  config:
+    global:
+      smtp_smarthost: 'smtp.gmail.com:587'
+      smtp_from: 'YOUR_EMAIL'
+      smtp_auth_username: 'YOUR_EMAIL'
+      smtp_auth_password: 'YOUR_APP_PASSWORD'
+    route:
+      group_by: ['namespace', 'alertname']
+      group_wait: 30s
+      group_interval: 5m
+      repeat_interval: 4h
+      receiver: 'null'
+      routes:
+        - receiver: 'email'
+          matchers: ['namespace = "wanderlust"', 'severity =~ "warning|critical"']
+        - receiver: 'email'
+          matchers: ['alertname =~ "KubeNodeNotReady|KubeNodeUnreachable"']
+    receivers:
+      - name: 'null'
+      - name: 'email'
+        email_configs:
+          - to: 'YOUR_EMAIL'
+            send_resolved: true
+kubeControllerManager: {enabled: false}
+kubeScheduler: {enabled: false}
+kubeEtcd: {enabled: false}
+kubeProxy: {enabled: false}
+additionalPrometheusRulesMap:
+  wanderlust:
+    groups:
+      - name: wanderlust
+        rules:
+          - alert: WanderlustAppDown
+            expr: kube_deployment_status_replicas_available{namespace="wanderlust"} < 1
+            for: 1m
+            labels: {severity: critical}
+            annotations: {summary: "{{ $labels.deployment }} has no available pod"}
+          - alert: WanderlustPodNotReady
+            expr: kube_deployment_status_replicas_unavailable{namespace="wanderlust"} > 0
+            for: 2m
+            labels: {severity: warning}
+            annotations: {summary: "{{ $labels.deployment }} has a pod that is not ready"}
+          - alert: WanderlustPodRestarting
+            expr: increase(kube_pod_container_status_restarts_total{namespace="wanderlust"}[10m]) > 2
+            labels: {severity: warning}
+            annotations: {summary: "{{ $labels.pod }} keeps restarting"}
+```
+
+```bash
+chmod 600 ~/monitoring-values.yaml
+```
+
+The control-plane components (`kubeControllerManager`, `kubeScheduler`, `kubeEtcd`, `kubeProxy`) are disabled because EKS does not expose them.
+
+### 2. Install
+
 ```bash
 helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
+helm repo update
+helm upgrade --install monitoring prometheus-community/kube-prometheus-stack \
+  --version 94.4.1 -n prometheus --create-namespace -f ~/monitoring-values.yaml
+kubectl -n prometheus get pods
 ```
 
-#
-- Create Prometheus Namespace
-```bash
-kubectl create namespace prometheus
-```
-```bash
-kubectl get ns
-```
+### 3. Open the tools
 
-#
-- Install Prometheus using Helm
-```bash
-helm install stable prometheus-community/kube-prometheus-stack -n prometheus
-```
-
-#
-- Verify prometheus installation
-```bash
-kubectl get pods -n prometheus
-```
-
-#
-- Check the services file (svc) of the Prometheus
-```bash
-kubectl get svc -n prometheus
-```
-
-#
-- Expose Prometheus and Grafana to the external world through Node Port
-> [!Important]
-> change it from Cluster IP to NodePort after changing make sure you save the file and open the assigned nodeport to the service.
+| Tool | Address |
+|---|---|
+| Grafana (user `admin`) | `http://<node-ip>:32000` |
+| Prometheus | `http://<node-ip>:32090` |
+| Alertmanager | `http://<node-ip>:32093` |
 
 ```bash
-kubectl edit svc stable-kube-prometheus-sta-prometheus -n prometheus
+kubectl -n prometheus get secret monitoring-grafana -o jsonpath='{.data.admin-password}' | base64 -d; echo
 ```
-![image](https://github.com/user-attachments/assets/90f5dc11-23de-457d-bbcb-944da350152e)
-![image](https://github.com/user-attachments/assets/ed94f40f-c1f9-4f50-a340-a68594856cc7)
 
-#
-- Verify service
+In Grafana open **Dashboards → Kubernetes / Compute Resources / Namespace (Pods)** and select `wanderlust`. The four "Utilisation" tiles stay at "No data" because the manifests do not set CPU and memory *requests and limits*.
+
+<!-- SCREENSHOT 15: the Grafana Namespace (Pods) dashboard for wanderlust. -->
+![Grafana dashboard](docs/screenshots/15-grafana-dashboard.png)
+
+### The alert rules
+
+| Alert | Condition | Severity | Meaning |
+|---|---|---|---|
+| `WanderlustAppDown` | No available replica of a deployment for 1 minute | critical | A part of the app is down |
+| `WanderlustPodNotReady` | A deployment has an unavailable pod for 2 minutes | warning | A rollout is stuck or a pod is unhealthy |
+| `WanderlustPodRestarting` | More than 2 container restarts in 10 minutes | warning | Crash loop |
+| `KubeNodeNotReady` / `KubeNodeUnreachable` | Built-in chart rules | | A cluster node is unhealthy |
+
+`Watchdog` is a built-in alert that always fires to prove Prometheus can reach Alertmanager, and it is routed to the `null` receiver.
+
+<!-- SCREENSHOT 17: Alertmanager page showing the Watchdog alert and, during the test, the Wanderlust alert. -->
+![Alertmanager](docs/screenshots/17-alertmanager.png)
+
+### Test the email path
+
+Send a fake alert that matches the route (wait about a minute, then check inbox and spam):
+
 ```bash
-kubectl get svc -n prometheus
+curl -XPOST http://<node-ip>:32093/api/v2/alerts -H 'Content-Type: application/json' \
+  -d '[{"labels":{"alertname":"EmailTest","namespace":"wanderlust","severity":"warning"},"annotations":{"summary":"test email"}}]'
 ```
 
-#
-- Now,let’s change the SVC file of the Grafana and expose it to the outer world
+If no email arrives, read why:
+
 ```bash
-kubectl edit svc stable-grafana -n prometheus
+kubectl -n prometheus logs -l app.kubernetes.io/name=alertmanager -c alertmanager --tail=30
 ```
-![image](https://github.com/user-attachments/assets/4a2afc1f-deba-48da-831e-49a63e1a8fb6)
 
-#
-- Check grafana service
+`535 Username and Password not accepted` means a wrong app password. A timeout means the cluster cannot reach Gmail.
+
+### Test a real alert
+
+Run `Wanderlust-CD` with a deliberately bad image tag (for example `bad-test` for both). Kubernetes cannot pull that image, so a new pod never becomes ready and `WanderlustPodNotReady` should fire after its `for` period. If the automatic rollback finishes before that period, the alert never fires: lower `for: 2m` to `30s` for the test and run `helm upgrade` again.
+
+<!-- SCREENSHOT 16: Prometheus > Alerts page with WanderlustPodNotReady Pending or Firing. -->
+![Prometheus alerts](docs/screenshots/16-prometheus-alerts.png)
+
+<!-- SCREENSHOT 18: the alert email and the "resolved" email (blur personal details). -->
+![Alert email](docs/screenshots/18-alert-email.png)
+
+> These alerts watch Kubernetes object and node state. They do not measure website response times or application error rates.
+
+---
+
+## 13. Testing the whole workflow
+
+1. **Change something visible** and push (for example the heading in `frontend/src/components/hero.tsx`).
+2. **Run `Wanderlust-CI`** (or wait for the poll). All stages should finish; OWASP may be yellow.
+3. **Check Git:** CD added a commit that changes the image lines in `kubernetes/*.yaml` to the new tag.
+4. **Watch ArgoCD** update the application. Speed it up with
+   `kubectl annotate application wanderlust -n argocd argocd.argoproj.io/refresh=hard --overwrite`.
+5. **Watch the rollout:** `kubectl get pods -n wanderlust -w` shows new pods starting and old ones going away.
+6. **Reload the site** (Ctrl+F5) and see the change.
+7. **Roll back** with `git revert` of the tag commit, push, and watch ArgoCD restore the previous images.
+8. **Failure demo:** run CD with a bad tag and watch the health check, the alert email, the rollback and the resolved email.
+
+<!-- SCREENSHOT 19: Jenkins console of the bad-tag run showing the failed health check and the rollback. -->
+![Rollback demo](docs/screenshots/19-rollback-demo.png)
+
+---
+
+## 14. Security design
+
+| Topic | What is done |
+|---|---|
+| **No stored AWS keys** | The Jenkins servers use IAM roles through instance profiles. |
+| **Least privilege** | The worker's role allows only ECR push and EC2 describe. The master's role allows EKS describe, ECR push and EC2 describe. |
+| **Network** | SSH, Jenkins, SonarQube and the NodePort range are open only to one IP (`my_ip_cidr`). Master and worker talk over private IPs. |
+| **Secrets** | The JWT secret, GitHub token and SonarQube token are Jenkins credentials. The repository holds only placeholders. The Gmail app password stays in a local file that is never committed. |
+| **Supply chain** | Trivy and OWASP Dependency-Check scan dependencies; SonarQube analyses the code. |
+| **Cluster access** | EKS *access entries* grant the master cluster-admin through its IAM role. |
+| **Docker** | The `ubuntu` user is in the `docker` group. (`chmod 777 /var/run/docker.sock`, which some guides suggest, is deliberately not used.) |
+
+---
+
+## 15. Cost and teardown
+
+Running everything costs real money: the EKS control plane is billed per hour, plus the two EKS nodes and the two Jenkins servers. Roughly **USD 10 to 15 per day** while all of it runs (check the AWS pricing pages for your region).
+
+**Pause between sessions:** stop the two Jenkins EC2 instances, scale nodes with `terraform apply -var node_count=0`, or destroy everything. The EKS control plane keeps billing even with zero nodes.
+
+**Remove everything:**
+
 ```bash
-kubectl get svc -n prometheus
+# on the Jenkins master: remove what Kubernetes created
+helm uninstall monitoring -n prometheus
+kubectl delete namespace argocd wanderlust prometheus --ignore-not-found
+
+# on your laptop
+cd terraform
+terraform destroy      # check the plan lists only wanderlust resources, then type yes
 ```
 
-#
-- Get a password for grafana
-```bash
-kubectl get secret --namespace prometheus stable-grafana -o jsonpath="{.data.admin-password}" | base64 --decode ; echo
-```
-> [!Note]
-> Username: admin
+It should end with `Destroy complete!`. Afterwards check the AWS console for leftovers (EC2 volumes, Elastic IPs, EKS, ECR) and your Billing page the next day.
 
-#
-- Now, view the Dashboard in Grafana
-![image](https://github.com/user-attachments/assets/d2e7ff2f-059d-48c4-92bb-9711943819c4)
-![image](https://github.com/user-attachments/assets/3d6652d0-7795-4fe9-8919-f33eac88db73)
-![image](https://github.com/user-attachments/assets/13321ee5-5d7b-4976-b409-25d3b865a42a)
-![image](https://github.com/user-attachments/assets/75a22e4b-ae81-4cad-9c92-21dd90d126a8)
+---
 
-#
-## Clean Up
-- <b id="Clean">Delete eks cluster</b>
-```bash
-eksctl delete cluster --name=wanderlust --region=ap-southeast-2
-```
+## 16. Troubleshooting
 
-#
+Real problems met while building this project:
 
-CI/CD webhook verification - 2026-12-03 09:07:28 UTC
-Auto trigger test
+| Symptom | Cause | Fix |
+|---|---|---|
+| SSH, Jenkins or NodePorts time out | Your home IP changed | Update `my_ip_cidr`, check the plan shows `0 to destroy`, run `terraform apply` |
+| `terraform plan` wants to **replace** the Jenkins servers | A newer Ubuntu image was published | `lifecycle { ignore_changes = [ami] }` in `ec2.tf` |
+| `The specified instance type is not eligible for Free Tier` | Free-plan account | Use `m7i-flex.large` in `terraform.tfvars` |
+| `terraform apply` hangs on the EKS cluster although AWS says `ACTIVE` | Terraform's wait stalled | Ctrl+C once, then `terraform untaint aws_eks_cluster.this` (or `terraform import aws_eks_cluster.this wanderlust`), then plan again |
+| SonarQube webhook: *Invalid URL ... not allowed for webhooks* | Private IP is blocked by default | Recreate the container with `-e SONAR_VALIDATEWEBHOOKS=false` |
+| SonarQube stage: `401 Unauthorized` | Wrong or unusable token | Create a **User token** and update `Sonar-token` |
+| OWASP: `Invalid API Key, length of 0` | The new NVD feed needs an API key | Request a free NVD key, add credential `nvd-api-key`; the stage is non-blocking meanwhile |
+| OWASP: `Couldn't find any executable in "null"` | Tool name mismatch | The Dependency-Check tool must be named exactly `dc` |
+| `docker: permission denied` on the worker | Agent started before the group change | Add `ubuntu` to `docker`, then disconnect and relaunch the agent |
+| Library `Shared` not found / no DSL method `code_checkout` | Library name or Library Path wrong | Name `Shared`, Library Path `jenkins-shared-library` |
+| Email step fails the job | SMTP not configured in Jenkins | Alerting is done by Alertmanager instead; the Jenkins email block is removed |
+| `mongo` and `redis` pods `Pending`; PV `Released` | Old claim reference left after the namespace was deleted | `kubectl patch pv mongo-pv -p '{"spec":{"claimRef":null}}'` |
+| Backend log: `Error connecting to Redis` | Backend started before Redis was ready and never retries | `kubectl rollout restart deploy/backend-deployment -n wanderlust` |
+| Home page shows grey placeholder boxes | The post list is empty (the app shows skeletons when empty) | Add a post with **Create post** |
+| ArgoCD page unreachable | Wrong scheme or IP | Use `https://`, accept the certificate, try the other node's IP |
+| `git push` rejected | Jenkins pushed to `main` | `git pull` first |
+| No alert email | Gmail credentials or routing | Send the fake alert (section 12) and read the Alertmanager log |
+
+---
+
+## 17. Known limitations and next steps
+
+This is a learning project, so it takes deliberate shortcuts:
+
+- **Frontend runs the Vite development server** inside the container. Production would serve a built bundle with nginx.
+- **No domain, HTTPS or load balancer.** Traffic uses node public IPs and NodePorts over HTTP. Production: Ingress or an ALB with TLS.
+- **`hostPath` storage:** MongoDB's data lives on one node's disk and is lost if that node is replaced. Production: EBS volumes (EBS CSI driver) or a managed database.
+- **The node IP is baked into the frontend image,** so a replaced node makes it stale until the next CI run.
+- **No readiness or liveness probes and no resource requests/limits.** Rolling updates cannot tell whether the app is truly ready, and Grafana's utilisation tiles have no data.
+- **Single replica of everything.**
+- **The backend does not retry Redis** if it is unavailable at start-up, and it exits when Redis disappears later.
+- **Config baked into images** (`.env.docker`). Production: Kubernetes Secrets or AWS Secrets Manager.
+- **Test gate and SonarQube gate are not enforcing** (see the note in section 10).
+
+Good next steps, in order: add probes and resource limits, fix the test gate, move storage to EBS, add an Ingress with TLS and a domain, serve the frontend through nginx, move secrets to Secrets Manager, and add application-level alerts (HTTP error rate and latency).
+
+---
+
+## 18. Credits
+
+- Application: the open-source *Wanderlust Mega Project*. See `LICENSE`.
+- Infrastructure, pipelines, GitOps, monitoring, alerting and this documentation: built and adapted by **vineeth961**.
