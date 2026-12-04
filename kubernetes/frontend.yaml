@@ -20,7 +20,7 @@ spec:
     spec:
       containers:
         - name: frontend
-          image: 667747482143.dkr.ecr.ap-southeast-2.amazonaws.com/wanderlust-frontend-beta:build-27
+          image: 667747482143.dkr.ecr.ap-southeast-2.amazonaws.com/wanderlust-frontend-beta:bad-test
           ports:
             - containerPort: 5173
           readinessProbe:
